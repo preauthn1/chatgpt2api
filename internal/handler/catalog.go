@@ -22,6 +22,10 @@ func (h *CatalogHandler) RegisterRoutes(router *gin.RouterGroup) { router.GET("/
 
 func (h *CatalogHandler) list(c *gin.Context) {
 	refresh, _ := strconv.ParseBool(c.Query("refresh"))
+	// 强制刷新会遍历全部账号请求上游，只允许管理员触发（A-02）。
+	if refresh && identity(c).Role != "admin" {
+		refresh = false
+	}
 	ids, err := h.service.List(c.Request.Context(), refresh)
 	if err != nil {
 		writeError(c, http.StatusBadGateway, err)

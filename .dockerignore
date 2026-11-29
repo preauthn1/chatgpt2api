@@ -1,10 +1,14 @@
-.git
-.idea
-.claude
-data
-config.yaml
-.env
-*.db
-docs
-assets
-README.md
+# 默认全部排除，只放行构建需要的文件（E-09）
+*
+!go.mod
+!go.sum
+!main.go
+!internal/
+!web/
+!VERSION
+internal/**/testdata/
+**/*_test.go
+**/*.bak*
+**/*.db
+**/*.db-*
+**/.env*

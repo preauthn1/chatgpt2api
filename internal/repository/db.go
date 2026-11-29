@@ -85,17 +85,40 @@ func legacyKeyPrefix(key string) string {
 	return key[:4] + "…" + key[len(key)-4:]
 }
 
+// migrateLegacyAPIKeys 把旧版明文 key 迁移为 sha256 哈希；在事务内执行且幂等：
+// - 查询条件只引用 key_hash 列，不在 SQL 里手写 `key` 引号（兼容 SQLite/MySQL/PostgreSQL）；
+// - 旧列 key 上有唯一索引，迁移后写入不可逆占位 "sha256:<hash>"，明文随之消失；
+// - 若上次迁移中断，留下 key="sha256:..." 但 key_hash 为空的行，会从占位中恢复 key_hash。
 func migrateLegacyAPIKeys(db *gorm.DB) error {
-	var items []APIKey
-	if err := db.Where("key_legacy <> '' AND key_hash = ''").Find(&items).Error; err != nil {
-		return err
-	}
-	for _, item := range items {
-		if err := db.Model(&APIKey{}).Where("id = ?", item.ID).Updates(map[string]any{"key_hash": legacyKeyHash(item.KeyLegacy), "key_prefix": legacyKeyPrefix(item.KeyLegacy), "key_legacy": ""}).Error; err != nil {
+	return db.Transaction(func(tx *gorm.DB) error {
+		var items []APIKey
+		if err := tx.Where("key_hash IS NULL OR key_hash = ?", "").Find(&items).Error; err != nil {
 			return err
 		}
-	}
-	return nil
+		for _, item := range items {
+			legacy := item.KeyLegacy
+			if legacy == "" {
+				continue
+			}
+			var hash, prefix string
+			if strings.HasPrefix(legacy, "sha256:") {
+				hash = strings.TrimPrefix(legacy, "sha256:")
+				if len(hash) != 64 {
+					return fmt.Errorf("api key %s 迁移占位格式异常", item.ID)
+				}
+				prefix = item.KeyPrefix
+				if prefix == "" {
+					prefix = hash[:4] + "…" + hash[60:]
+				}
+			} else {
+				hash, prefix = legacyKeyHash(legacy), legacyKeyPrefix(legacy)
+			}
+			if err := tx.Model(&APIKey{}).Where("id = ?", item.ID).Updates(map[string]any{"key_hash": hash, "key_prefix": prefix, "key": "sha256:" + hash}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func migrateSQLite(db *gorm.DB, models []any) error {

@@ -176,42 +176,48 @@ func (s *AccountService) RecordTextError(ctx context.Context, token string, err 
 	s.recordRefreshError(ctx, token, err.Error())
 }
 
-func (s *AccountService) ImageToken(ctx context.Context, routes []string, plans []string) (string, error) {
+// ImageToken 返回访问令牌与抢占到的账号 ID；调用方必须用该 ID 调 ReleaseImageLease 释放。
+func (s *AccountService) ImageToken(ctx context.Context, routes []string, plans []string) (string, int64, error) {
 	attempted := map[string]bool{}
 	for attempts := 0; attempts < 20; {
 		concurrency := max(1, s.proxy.config.Image.AccountConcurrency)
 		selected, acquired, err := s.repo.AcquireImageAccount(ctx, routes, plans, concurrency, attempted)
 		if err != nil {
-			return "", err
+			return "", 0, err
 		}
 		if !acquired {
 			available, err := s.repo.ImageAccountAvailable(ctx, routes, plans, attempted)
 			if err != nil {
-				return "", err
+				return "", 0, err
 			}
 			if !available {
-				return "", fmt.Errorf("当前没有可用图片额度（已尝试 %d 个账号）", len(attempted))
+				return "", 0, fmt.Errorf("当前没有可用图片额度（已尝试 %d 个账号）", len(attempted))
 			}
 			select {
 			case <-ctx.Done():
-				return "", ctx.Err()
+				return "", 0, ctx.Err()
 			case <-time.After(time.Second):
 				continue
 			}
 		}
 		attempts++
-		attempted[*selected.Email] = true
+		if selected.Email != nil {
+			attempted[*selected.Email] = true
+		}
 		account, err := s.remoteInfo(ctx, selected.AccessToken)
 		if err == nil && account.Status == "正常" && account.Quota > 0 && (account.IsCodex || slices.Contains(routes, "web")) && (len(plans) == 0 || slices.Contains(plans, account.Type)) {
-			return account.AccessToken, nil
+			return account.AccessToken, selected.ID, nil
 		}
 		s.repo.ReleaseImageAccountByID(ctx, selected.ID)
 	}
-	return "", fmt.Errorf("当前没有可用图片额度（已尝试 %d 个账号）", len(attempted))
+	return "", 0, fmt.Errorf("当前没有可用图片额度（已尝试 %d 个账号）", len(attempted))
 }
 
-func (s *AccountService) ReleaseImageToken(ctx context.Context, token string, success bool) {
-	s.repo.ReleaseImageAccount(ctx, tokenEmail(token), success, time.Now().UTC().Format(time.RFC3339))
+// ReleaseImageLease 按抢占时的账号 ID 释放，不依赖 token 里的 email（C-07）。
+func (s *AccountService) ReleaseImageLease(ctx context.Context, id int64, success bool) {
+	if _, err := s.repo.ReleaseImageAccountByLease(ctx, id, success, time.Now().UTC().Format(time.RFC3339)); err != nil && !errors.Is(err, repository.ErrNotFound) {
+		log.Printf("release image account %d: %v", id, err)
+	}
 }
 
 func (s *AccountService) Refresh(ctx context.Context, tokens []string) (int, []map[string]string) {
@@ -312,7 +318,7 @@ func (s *AccountService) refreshToken(ctx context.Context, item repository.Accou
 		return item.AccessToken, nil
 	}
 	defer response.Body.Close()
-	body, err := io.ReadAll(response.Body)
+	body, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	if err != nil {
 		s.recordRefreshError(ctx, item.AccessToken, err.Error())
 		return item.AccessToken, nil

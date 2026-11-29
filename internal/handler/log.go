@@ -1,11 +1,11 @@
 package handler
 
 import (
-	"time"
 	"github.com/preauthn1/chatgpt2api/internal/repository"
 	"github.com/preauthn1/chatgpt2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"net/http"
+	"time"
 )
 
 type LogHandler struct{ service *service.LogService }
@@ -35,7 +35,9 @@ func (h *LogHandler) deleteMany(c *gin.Context) {
 	writeResult(c, gin.H{"removed": removed}, err)
 }
 func toLogResponse(item repository.Log) LogResponse {
-	return LogResponse{ID: item.ID, Time: item.Time, Summary: item.Summary, Detail: item.Detail}
+	// 日志里保存的是未签名图片地址，读取时按会话同样的规则重新签名。
+	detail, _ := signStoredValue(map[string]any(item.Detail)).(map[string]any)
+	return LogResponse{ID: item.ID, Time: item.Time, Summary: item.Summary, Detail: detail}
 }
 
 type LogResponse struct {

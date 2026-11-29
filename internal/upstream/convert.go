@@ -121,6 +121,10 @@ func (u *OpenAIBackendAPI) convertMessage(ctx context.Context, message map[strin
 	return map[string]any{"id": messageID, "author": map[string]any{"role": role, "name": nil, "metadata": map[string]any{}}, "create_time": float64(time.Now().UnixNano()) / 1e9, "update_time": nil, "content": map[string]any{"content_type": contentType, "parts": parts}, "metadata": metadata, "channel": nil, "recipient": "all", "status": "finished_successfully", "end_turn": nil, "weight": 1}, nil
 }
 
+// ErrNoAssistantText 表示上游 SSE 正常结束但没有助手文字。常见于模型在普通对话里
+// 直接调用了生图工具（回复内容是图片而不是文字）。
+var ErrNoAssistantText = errors.New("ChatGPT SSE completed without assistant text")
+
 func readConversationSSE(reader io.Reader, delta func(string) error) (string, error) {
 	return readConversationSSEWithTextRequirement(reader, delta, true)
 }
@@ -235,7 +239,7 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 		return conversationID, messageID, current, err
 	}
 	if current == "" && requireText {
-		return conversationID, messageID, current, fmt.Errorf("ChatGPT SSE completed without assistant text: conversation_id=%s, events=%v, assistant_channels=%v, upstream_error=%s", defaultConversationID(conversationID), eventCounts, channels, defaultUpstreamError(upstreamError))
+		return conversationID, messageID, current, fmt.Errorf("%w: conversation_id=%s, events=%v, assistant_channels=%v, upstream_error=%s", ErrNoAssistantText, defaultConversationID(conversationID), eventCounts, channels, defaultUpstreamError(upstreamError))
 	}
 	return conversationID, messageID, current, nil
 }

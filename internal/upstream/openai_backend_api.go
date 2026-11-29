@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -300,12 +302,17 @@ func (u *OpenAIBackendAPI) PollImages(ctx context.Context, conversationID string
 func (u *OpenAIBackendAPI) PollImagesFor(ctx context.Context, conversationID string, timeout time.Duration) ([]string, error) {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		ids, err := u.ImageIDs(ctx, conversationID)
+		detail, err := u.Conversation(ctx, conversationID)
 		if err != nil {
 			return nil, err
 		}
-		if len(ids) > 0 {
+		if ids := generatedImageIDs(detail); len(ids) > 0 {
 			return ids, nil
+		}
+		// 上游已用一段最终文字结束本轮、且没有任何生图工具消息时，说明是拒绝（多为内容策略），
+		// 立即返回，不再空等到轮询超时、也不换号重试。
+		if refusal := finishedWithoutImage(detail); refusal != "" {
+			return nil, fmt.Errorf("content policy: %s", refusal)
 		}
 		select {
 		case <-ctx.Done():
@@ -342,6 +349,9 @@ func (u *OpenAIBackendAPI) Upload(ctx context.Context, data []byte, width int, h
 	fileID, _ := metadata["file_id"].(string)
 	if uploadURL == "" || fileID == "" {
 		return nil, errors.New("upstream file upload metadata is incomplete")
+	}
+	if err := checkObjectURL(uploadURL); err != nil {
+		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, bytes.NewReader(data))
 	if err != nil {
@@ -393,6 +403,9 @@ func (u *OpenAIBackendAPI) Download(ctx context.Context, conversationID string, 
 	if downloadURL == "" {
 		return nil, errors.New("upstream file download URL is missing")
 	}
+	if err := checkObjectURL(downloadURL); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
 	if err != nil {
 		return nil, err
@@ -413,7 +426,43 @@ func (u *OpenAIBackendAPI) Download(ctx context.Context, conversationID string, 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, responseError("image download", response)
 	}
-	return io.ReadAll(response.Body)
+	return readLimited(response.Body, maxDownloadBytes)
+}
+
+// maxDownloadBytes 限制单个上游文件（图片/音频）下载大小，防止异常响应耗尽内存。
+const maxDownloadBytes = 64 << 20
+
+func readLimited(body io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, errors.New("upstream file exceeds size limit")
+	}
+	return data, nil
+}
+
+// checkObjectURL 约束上游返回的 upload_url / download_url（D-06）：
+// 只允许 https、默认端口、公网域名，且属于 OpenAI 或其对象存储域名；拒绝 IP 字面量与内网地址。
+func checkObjectURL(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme != "https" || parsed.User != nil || parsed.Host == "" {
+		return errors.New("upstream object url rejected")
+	}
+	if port := parsed.Port(); port != "" && port != "443" {
+		return errors.New("upstream object url rejected")
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if net.ParseIP(host) != nil {
+		return errors.New("upstream object url rejected")
+	}
+	for _, suffix := range []string{"chatgpt.com", "openai.com", "oaiusercontent.com", "oaistatic.com", "blob.core.windows.net"} {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return nil
+		}
+	}
+	return errors.New("upstream object url host not allowed: " + host)
 }
 
 func (u *OpenAIBackendAPI) GenerateImage(ctx context.Context, prompt string, model string, images [][]byte) ([]byte, string, error) {
@@ -743,6 +792,43 @@ func messageCreateTime(message map[string]any) float64 {
 	default:
 		return 0
 	}
+}
+
+// finishedWithoutImage 判断会话是否已经结束且没有生图：最后一条是 end_turn 的助手文字，
+// 且整段会话里没有 tool 角色或 image_gen_async 消息（异步生图进行中时会有）。返回拒绝文字。
+func finishedWithoutImage(detail map[string]any) string {
+	messages := conversationMessages(detail)
+	if len(messages) == 0 {
+		return ""
+	}
+	for _, message := range messages {
+		author, _ := message["author"].(map[string]any)
+		metadata, _ := message["metadata"].(map[string]any)
+		if author["role"] == "tool" || metadata["image_gen_async"] == true || metadata["async_task_type"] != nil {
+			return ""
+		}
+	}
+	last := messages[len(messages)-1]
+	author, _ := last["author"].(map[string]any)
+	content, _ := last["content"].(map[string]any)
+	if author["role"] != "assistant" || last["end_turn"] != true || content["content_type"] != "text" {
+		return ""
+	}
+	parts, _ := content["parts"].([]any)
+	text := ""
+	for _, part := range parts {
+		if value, ok := part.(string); ok {
+			text += value
+		}
+	}
+	text = strings.TrimSpace(text)
+	if len(text) > 300 {
+		text = text[:300]
+	}
+	if text == "" {
+		return "上游未生成图片"
+	}
+	return text
 }
 
 func generatedImageIDs(detail map[string]any) []string {

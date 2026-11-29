@@ -40,7 +40,11 @@ func TestImageAccountAvailable(t *testing.T) {
 		}
 	}
 
-	if _, err := repo.UpdateAccount(ctx, email, map[string]any{"quota": 0}); err != nil {
+	stored, err := repo.AccountByEmail(ctx, email)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.UpdateAccount(ctx, stored.ID, map[string]any{"quota": 0}); err != nil {
 		t.Fatal(err)
 	}
 	if available, err := repo.ImageAccountAvailable(ctx, []string{"web"}, nil, nil); err != nil || available {

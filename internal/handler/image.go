@@ -168,6 +168,7 @@ func (h *ImageHandler) cleanup(c *gin.Context) {
 	result, err := h.service.Cleanup(c.Request.Context(), target, dry)
 	writeResult(c, result, err)
 }
+
 // requestBaseURL 优先用配置里的对外基址；未配置时才退回请求 Host（内网/本地场景）。
 func requestBaseURL(c *gin.Context) string {
 	if publicBaseURL != "" {
@@ -177,7 +178,7 @@ func requestBaseURL(c *gin.Context) string {
 	if c.Request.TLS != nil {
 		scheme = "https"
 	}
-	if value := c.GetHeader("X-Forwarded-Proto"); value != "" {
+	if value := strings.ToLower(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto"))); value == "http" || value == "https" {
 		scheme = value
 	}
 	return scheme + "://" + c.Request.Host

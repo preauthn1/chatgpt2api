@@ -25,7 +25,7 @@ func (e *UpstreamHTTPError) Error() string {
 }
 
 func responseError(context string, response *http.Response) error {
-	body, _ := io.ReadAll(response.Body)
+	body, _ := io.ReadAll(io.LimitReader(response.Body, 64<<10))
 	response.Body.Close()
 	return &UpstreamHTTPError{Context: context, StatusCode: response.StatusCode, Body: string(body)}
 }

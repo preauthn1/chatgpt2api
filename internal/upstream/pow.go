@@ -43,9 +43,13 @@ func (p POW) BuildPToken(userAgent string, scriptSources []string, dataBuild str
 
 func (p POW) BuildProofToken(seed string, difficulty string, userAgent string, scriptSources []string, dataBuild string) (string, error) {
 	config := p.BuildConfig(userAgent, scriptSources, dataBuild)
+	// difficulty 来自上游：必须非空且不超过摘要长度，否则 digest[:len(target)] 越界或空目标秒过（D-05）。
 	target, err := hex.DecodeString(difficulty)
 	if err != nil {
 		return "", err
+	}
+	if len(target) == 0 || len(target) > sha3.New512().Size() {
+		return "", errors.New("invalid proof difficulty")
 	}
 	seedBytes := []byte(seed)
 	for nonce := range 500000 {

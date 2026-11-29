@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"mime/multipart"
 	"net/textproto"
 	"net/url"
@@ -62,7 +61,7 @@ func (u *OpenAIBackendAPI) Synthesize(ctx context.Context, conversationID string
 		return nil, "", err
 	}
 	defer response.Body.Close()
-	data, err := io.ReadAll(response.Body)
+	data, err := readLimited(response.Body, maxDownloadBytes)
 	if err != nil {
 		return nil, "", err
 	}

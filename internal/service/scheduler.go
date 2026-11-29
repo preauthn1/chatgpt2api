@@ -1,8 +1,8 @@
 package service
 
 import (
-	"log"
 	"context"
+	"log"
 	"time"
 
 	"github.com/preauthn1/chatgpt2api/internal/config"

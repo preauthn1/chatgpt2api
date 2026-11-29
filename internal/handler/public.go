@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/preauthn1/chatgpt2api/internal/config"
+	"github.com/preauthn1/chatgpt2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -24,6 +25,7 @@ var (
 func ConfigurePublic(base, secret string) {
 	publicBaseURL = strings.TrimSuffix(strings.TrimSpace(base), "/")
 	imageSignSecret = strings.TrimSpace(secret)
+	service.ImageURLSigner = signStoredURL
 }
 
 // signImagePath 给图片相对路径加过期时间与 HMAC 签名。
@@ -53,7 +55,7 @@ func verifyImageSignature(c *gin.Context, path string) bool {
 		return false
 	}
 	value, err := strconv.ParseInt(expires, 10, 64)
-	if err != nil || time.Now().Unix() > value {
+	if err != nil || time.Now().Unix() > value || value > time.Now().Add(7*time.Hour).Unix() || len(signature) != 32 {
 		return false
 	}
 	mac := hmac.New(sha256.New, []byte(imageSignSecret))
@@ -63,6 +65,7 @@ func verifyImageSignature(c *gin.Context, path string) bool {
 }
 
 // signAbsoluteURL 给已经拼好的绝对图片地址追加签名参数。
+// 已带旧 exp/sig 的链接会被覆盖为新签名（历史记录里的过期链接读取时自动续签）。
 func signAbsoluteURL(raw string) string {
 	if imageSignSecret == "" || raw == "" {
 		return raw

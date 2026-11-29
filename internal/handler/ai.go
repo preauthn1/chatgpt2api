@@ -209,7 +209,7 @@ func (h *AIHandler) chat(c *gin.Context) {
 			output.WriteString(text)
 			if err != nil {
 				success = false
-				emit(gin.H{"error": gin.H{"message": err.Error(), "type": "upstream_error"}})
+				emit(gin.H{"error": gin.H{"message": publicError(err), "type": "upstream_error"}})
 			} else {
 				delta := gin.H{"content": protocol.VisibleToolText(text)}
 				if len(calls) > 0 {
@@ -238,7 +238,7 @@ func (h *AIHandler) chat(c *gin.Context) {
 			push(stream.Flush())
 			if err != nil {
 				success = false
-				emit(gin.H{"error": gin.H{"message": err.Error(), "type": "upstream_error"}})
+				emit(gin.H{"error": gin.H{"message": publicError(err), "type": "upstream_error"}})
 			} else {
 				emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}})
 			}
@@ -426,7 +426,7 @@ func (h *AIHandler) responses(c *gin.Context) {
 			}, callLog)
 		}
 		if err != nil {
-			emit(gin.H{"type": "error", "error": gin.H{"message": err.Error()}})
+			emit(gin.H{"type": "error", "error": gin.H{"message": publicError(err)}})
 		} else {
 			response := responseObject(id, model, created, text.String(), messages)
 			items := response["output"].([]any)
@@ -516,7 +516,7 @@ func (h *AIHandler) messages(c *gin.Context) {
 		if hasFunctionTools(body["tools"]) {
 			text, err := h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), false, nil, callLog)
 			if err != nil {
-				writeAnthropic(c, "error", gin.H{"type": "error", "error": gin.H{"type": "upstream_error", "message": err.Error()}})
+				writeAnthropic(c, "error", gin.H{"type": "error", "error": gin.H{"type": "upstream_error", "message": publicError(err)}})
 				return
 			}
 			index := 0
@@ -551,7 +551,7 @@ func (h *AIHandler) messages(c *gin.Context) {
 			return nil
 		}, callLog)
 		if err != nil {
-			writeAnthropic(c, "error", gin.H{"type": "error", "error": gin.H{"type": "upstream_error", "message": err.Error()}})
+			writeAnthropic(c, "error", gin.H{"type": "error", "error": gin.H{"type": "upstream_error", "message": publicError(err)}})
 		} else {
 			writeAnthropic(c, "content_block_stop", gin.H{"type": "content_block_stop", "index": 0})
 			writeAnthropic(c, "message_delta", gin.H{"type": "message_delta", "delta": gin.H{"stop_reason": "end_turn", "stop_sequence": nil}, "usage": gin.H{"output_tokens": service.CountTextTokens(output.String(), model)}})
@@ -900,6 +900,7 @@ func imageReferences(value any) []imageReference {
 	}
 	return nil
 }
+
 // 图片地址只允许访问公网，拨号时校验解析后的真实地址，重定向和域名解析到内网同样会被拒绝
 var imageFetchClient = &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{DialContext: (&net.Dialer{Timeout: 10 * time.Second, Control: func(network string, address string, conn syscall.RawConn) error {
 	host, _, _ := net.SplitHostPort(address)
@@ -1188,7 +1189,7 @@ func writeImageError(c *gin.Context, err error) {
 		}
 		param = imageErr.Param
 	}
-	message := err.Error()
+	message := publicError(err)
 	lower := strings.ToLower(message)
 	if code == "upstream_prepare_rejected" {
 		message = "The upstream rejected the conversation preparation request. Try again with fewer reference images, or retry later."
@@ -1198,12 +1199,11 @@ func writeImageError(c *gin.Context, err error) {
 	c.JSON(status, gin.H{"error": gin.H{"message": message, "type": errorType, "param": param, "code": code}})
 }
 
-
 // writeChatError 把"没有可用账号"这类调用方错误映射成 400，
 // 其余上游故障仍返回 502，避免客户端把 4xx 当成供应商故障反复重试。
 func writeChatError(c *gin.Context, err error) {
 	status := http.StatusBadGateway
-	if errors.Is(err, service.ErrModelUnavailable) {
+	if errors.Is(err, service.ErrModelUnavailable) || strings.HasPrefix(err.Error(), "content policy:") {
 		status = http.StatusBadRequest
 	}
 	writeError(c, status, err)

@@ -59,7 +59,7 @@ func TestParseImageRequestMultipart(t *testing.T) {
 	}
 	context := testContext(httptest.NewRequest(http.MethodPost, "/v1/images/edits", body))
 	context.Request.Header.Set("Content-Type", writer.FormDataContentType())
-	request, err := parseImageRequest(context)
+	request, err := parseImageRequest(context, "url")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +95,7 @@ func parseJSONImageRequest(t *testing.T, path string, body map[string]any) (requ
 	}
 	context := testContext(httptest.NewRequest(http.MethodPost, path, bytes.NewReader(data)))
 	context.Request.Header.Set("Content-Type", "application/json")
-	return parseImageRequest(context)
+	return parseImageRequest(context, "url")
 }
 
 func testContext(request *http.Request) *gin.Context {

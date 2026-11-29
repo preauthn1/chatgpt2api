@@ -2,6 +2,7 @@ package handler
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 
@@ -27,7 +28,7 @@ func (h *AccountHandler) RegisterRoutes(router *gin.RouterGroup) {
 }
 
 func (h *AccountHandler) list(c *gin.Context) {
-	page, pageSize := intQuery(c.Query("page"), 1), intQuery(c.Query("page_size"), 10)
+	page, pageSize := intQuery(c.Query("page"), 1), min(intQuery(c.Query("page_size"), 10), maxPageSize)
 	items, total, types, err := h.service.List(c.Request.Context(), page, pageSize, c.Query("query"), c.Query("type"), c.Query("status"))
 	if err != nil {
 		writeError(c, http.StatusInternalServerError, err)
@@ -51,6 +52,10 @@ func (h *AccountHandler) add(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, errors.New("账号数据格式不正确"))
 		return
 	}
+	if len(body) > maxBatchItems {
+		writeError(c, http.StatusBadRequest, fmt.Errorf("一次最多导入 %d 个账号", maxBatchItems))
+		return
+	}
 	items := make([]repository.Account, 0, len(body))
 	for _, item := range body {
 		items = append(items, accountFromRequest(item))
@@ -63,6 +68,10 @@ func (h *AccountHandler) delete(c *gin.Context) {
 	var body DeleteAccountsRequest
 	if err := c.ShouldBindJSON(&body); err != nil || len(body.IDs) == 0 {
 		writeError(c, http.StatusBadRequest, errors.New("请选择要删除的账号"))
+		return
+	}
+	if len(body.IDs) > maxBatchItems {
+		writeError(c, http.StatusBadRequest, fmt.Errorf("一次最多删除 %d 个账号", maxBatchItems))
 		return
 	}
 	removed, err := h.service.Delete(c.Request.Context(), body.IDs)
@@ -101,12 +110,7 @@ func (h *AccountHandler) update(c *gin.Context) {
 		writeResult(c, nil, err)
 		return
 	}
-	items, _, _, err := h.service.List(c.Request.Context(), 1, 1000000, "", "", "")
-	responses := make([]AccountResponse, 0, len(items))
-	for _, account := range items {
-		responses = append(responses, toAccountResponse(account))
-	}
-	writeResult(c, gin.H{"item": toAccountResponse(item), "items": responses}, err)
+	writeResult(c, gin.H{"item": toAccountResponse(item)}, nil)
 }
 
 func (h *AccountHandler) refreshQuota(c *gin.Context) {
@@ -134,6 +138,12 @@ func accountFromRequest(r AccountRequest) repository.Account {
 func toAccountResponse(item repository.Account) AccountResponse {
 	return AccountResponse{ID: item.ID, Email: item.Email, UserID: item.UserID, AccountID: item.AccountID, Type: item.Type, IsCodex: item.IsCodex, Status: item.Status, Quota: item.Quota, Proxy: item.Proxy, Remaining: item.Remaining, ResetAfter: item.ResetAfter, Success: item.Success, Fail: item.Fail, LastUsedAt: item.LastUsedAt, LastRefreshAt: item.LastRefreshAt, LastError: item.LastError, CreatedAt: item.CreatedAt, ImageInflight: item.ImageInflight, TextInflight: item.TextInflight}
 }
+
+// maxBatchItems 限制单次批量请求的条目数（F-02）。
+const maxBatchItems = 5000
+
+// maxPageSize 限制分页查询单页条数。
+const maxPageSize = 1000
 
 func intQuery(value string, fallback int) int {
 	if value == "" {

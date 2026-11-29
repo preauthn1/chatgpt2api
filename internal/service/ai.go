@@ -27,6 +27,9 @@ import (
 	"github.com/disintegration/imaging"
 )
 
+// ImageURLSigner 由 handler 在启动时注入，用于给写进文本回复里的图片链接签名。
+var ImageURLSigner = func(raw string) string { return raw }
+
 type AIService struct {
 	accounts *AccountService
 	catalog  *CatalogService
@@ -152,6 +155,23 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 			}
 			return nil
 		})
+		if errors.Is(err, chatgpt.ErrNoAssistantText) && conversationID != "" && !emitted {
+			// 对话里模型直接生成了图片：取回图片、存储，并以 Markdown 图片作为回复内容。
+			callLog.Add("上游以图片回复，开始取回图片", map[string]any{"conversation_id": conversationID})
+			if text, imageErr := s.recoverConversationImages(ctx, client, conversationID); imageErr == nil {
+				err = nil
+				output.WriteString(text)
+				authoritative = text
+				if delta != nil {
+					if deltaErr := delta(text); deltaErr != nil {
+						err = deltaErr
+					}
+				}
+			} else {
+				callLog.Add("取回图片失败", map[string]any{"error": imageErr.Error()})
+				err = imageErr
+			}
+		}
 		if err == nil {
 			// 上游中途重写时增量流不完整，以返回的权威全文为准
 			if authoritative != "" {
@@ -188,6 +208,34 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 		return finalText, nil
 	}
 	return output.String(), err
+}
+
+// recoverConversationImages 轮询会话中模型生成的图片，下载并保存，返回 Markdown 图片文本。
+// 会话已结束却没有图片时（拒绝）直接返回拒绝原因。
+func (s *AIService) recoverConversationImages(ctx context.Context, client *chatgpt.OpenAIBackendAPI, conversationID string) (string, error) {
+	ids, err := client.PollImagesFor(ctx, conversationID, time.Duration(max(60, s.config.Image.PollTimeoutSeconds))*time.Second)
+	if err != nil {
+		return "", err
+	}
+	lines := make([]string, 0, len(ids))
+	for index, id := range ids {
+		if index >= 4 {
+			break
+		}
+		data, err := client.Download(ctx, conversationID, id)
+		if err != nil {
+			return "", err
+		}
+		stored, err := s.images.Save(ctx, data, s.config.BaseURL)
+		if err != nil {
+			return "", err
+		}
+		lines = append(lines, fmt.Sprintf("![image-%d](%s)", index+1, ImageURLSigner(stored.URL)))
+	}
+	if len(lines) == 0 {
+		return "", errors.New("上游未生成图片")
+	}
+	return strings.Join(lines, "\n\n"), nil
 }
 
 func (s *AIService) PrepareMessages(messages []map[string]any) []map[string]any {
@@ -274,12 +322,12 @@ func (s *AIService) StoreProtocol(key string, stream bool, value any) {
 
 // generateImage 选一个账号生成一张图；retryable 表示换号重试可能成功（内容违规和没有可用额度不会重试）。
 func (s *AIService) generateImage(ctx context.Context, request ImageRequest, callLog *CallLog, index int) (ImageResult, bool, error) {
-	token, err := s.accounts.ImageToken(ctx, callLog.identity.Routes, callLog.identity.Plans)
+	token, leaseID, err := s.accounts.ImageToken(ctx, callLog.identity.Routes, callLog.identity.Plans)
 	if err != nil {
 		return ImageResult{}, false, newImageError(err)
 	}
 	success := false
-	defer func() { s.accounts.ReleaseImageToken(context.Background(), token, success) }()
+	defer func() { s.accounts.ReleaseImageLease(context.Background(), leaseID, success) }()
 	account, _ := s.accounts.Account(ctx, token)
 	codex := account.IsCodex && slices.Contains(callLog.identity.Routes, "codex")
 	email := ""

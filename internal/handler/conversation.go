@@ -1,13 +1,13 @@
 package handler
 
 import (
-	"time"
 	"errors"
 	"github.com/preauthn1/chatgpt2api/internal/repository"
 	"github.com/preauthn1/chatgpt2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"net/http"
 	"strconv"
+	"time"
 )
 
 type ConversationHandler struct{ service *service.ConversationService }
@@ -129,7 +129,8 @@ func conversationID(c *gin.Context) (int64, bool) {
 	return id, true
 }
 func toConversationResponse(item repository.Conversation) ConversationResponse {
-	return ConversationResponse{ID: item.ID, Title: item.Title, Type: item.Type, Model: item.Model, Messages: item.Messages, Extra: item.Extra, CreatedAt: item.CreatedAt, UpdatedAt: item.UpdatedAt}
+	extra, _ := signStoredValue(map[string]any(item.Extra)).(map[string]any)
+	return ConversationResponse{ID: item.ID, Title: item.Title, Type: item.Type, Model: item.Model, Messages: signStoredValue(item.Messages), Extra: extra, CreatedAt: item.CreatedAt, UpdatedAt: item.UpdatedAt}
 }
 
 type ConversationResponse struct {

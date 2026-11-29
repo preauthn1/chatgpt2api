@@ -56,9 +56,9 @@ func keyPrefix(key string) string {
 func (s *AuthService) apiKey(ctx context.Context, key string) (repository.APIKey, error) {
 	hash := keyHash(key)
 	s.mu.RLock()
-	cached, ok := s.keys[key]
+	cached, ok := s.keys[hash]
 	s.mu.RUnlock()
-	if ok && time.Now().Before(cached.expiresAt) {
+	if ok && time.Now().Before(cached.expiresAt) && cached.item.Enabled {
 		return cached.item, nil
 	}
 	item, err := s.repo.APIKeyByHash(ctx, hash)
@@ -66,7 +66,10 @@ func (s *AuthService) apiKey(ctx context.Context, key string) (repository.APIKey
 		return item, err
 	}
 	s.mu.Lock()
-	s.keys[key] = cachedKey{item: item, expiresAt: time.Now().Add(30 * time.Second)}
+	if len(s.keys) > 4096 {
+		clear(s.keys)
+	}
+	s.keys[hash] = cachedKey{item: item, expiresAt: time.Now().Add(5 * time.Second)}
 	s.mu.Unlock()
 	return item, nil
 }
@@ -75,6 +78,12 @@ func (s *AuthService) clearKeys() {
 	s.mu.Lock()
 	clear(s.keys)
 	s.mu.Unlock()
+}
+
+// IsAdminKey 以恒定时间判断 Authorization 是否为管理员密钥。
+func (s *AuthService) IsAdminKey(authorization string) bool {
+	scheme, key, ok := strings.Cut(authorization, " ")
+	return ok && strings.EqualFold(scheme, "bearer") && key != "" && subtle.ConstantTimeCompare([]byte(key), []byte(s.adminKey)) == 1
 }
 
 func (s *AuthService) Authenticate(ctx context.Context, authorization string, touch bool) (Identity, error) {
@@ -123,7 +132,7 @@ func (s *AuthService) Create(ctx context.Context, name string, key string, plan 
 	if err != nil {
 		return repository.APIKey{}, err
 	}
-	item := repository.APIKey{ID: strings.ReplaceAll(uuid.NewString(), "-", ""), Name: name, Role: "user", KeyHash: hash, KeyPrefix: keyPrefix(key), Plan: strings.Join(plan, ","), Route: strings.Join(route, ","), Enabled: true, CreatedAt: time.Now().UTC()}
+	item := repository.APIKey{ID: strings.ReplaceAll(uuid.NewString(), "-", ""), Name: name, Role: "user", KeyHash: hash, KeyPrefix: keyPrefix(key), KeyLegacy: "sha256:" + hash, Plan: strings.Join(plan, ","), Route: strings.Join(route, ","), Enabled: true, CreatedAt: time.Now().UTC()}
 	return item, s.repo.SaveAPIKey(ctx, item)
 }
 
@@ -157,7 +166,7 @@ func (s *AuthService) Update(ctx context.Context, id string, name *string, enabl
 		}
 		item.KeyHash = keyHash(*key)
 		item.KeyPrefix = keyPrefix(*key)
-		item.KeyLegacy = ""
+		item.KeyLegacy = "sha256:" + item.KeyHash
 	}
 	if enabled != nil {
 		item.Enabled = *enabled

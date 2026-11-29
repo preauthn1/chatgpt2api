@@ -72,7 +72,7 @@ func (s *SourceService) CPAFiles(ctx context.Context, pool repository.CPA) ([]ma
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(pool.BaseURL, "/")+"/v0/management/auth-files", nil)
 	req.Header.Set("Authorization", "Bearer "+pool.SecretKey)
 	req.Header.Set("Accept", "application/json")
-	response, err := s.proxy.Client("", false, false).Do(req)
+	response, err := s.proxy.ControlledClient().Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +100,18 @@ func (s *SourceService) CPAFiles(ctx context.Context, pool repository.CPA) ([]ma
 	return items, nil
 }
 
+// maxImportItems 限制单次导入请求的条目数（C-04/F-02）。
+const maxImportItems = 5000
+
 func (s *SourceService) ImportCPA(ctx context.Context, pool repository.CPA, names []string) (repository.ImportJob, error) {
+	if len(names) > maxImportItems {
+		return repository.ImportJob{}, fmt.Errorf("一次最多导入 %d 个账号文件", maxImportItems)
+	}
+	for _, name := range names {
+		if len(name) > 512 {
+			return repository.ImportJob{}, errors.New("账号文件名过长")
+		}
+	}
 	if len(names) == 0 {
 		return repository.ImportJob{}, errors.New("selected files is required")
 	}
@@ -123,19 +134,27 @@ func (s *SourceService) runCPAImport(pool repository.CPA, names []string) {
 		token string
 		err   error
 	}
-	results := make(chan result, len(names))
-	semaphore := make(chan struct{}, min(16, len(names)))
+	// 固定 worker 池：goroutine 数与 channel 容量不随 names 数量增长（C-04）。
+	workers := min(16, len(names))
+	jobs := make(chan string)
+	results := make(chan result, workers)
 	var wait sync.WaitGroup
-	for _, name := range names {
+	for range workers {
 		wait.Add(1)
-		go func(name string) {
+		go func() {
 			defer wait.Done()
-			semaphore <- struct{}{}
-			defer func() { <-semaphore }()
-			token, err := s.fetchCPAToken(ctx, pool, name)
-			results <- result{name: name, token: token, err: err}
-		}(name)
+			for name := range jobs {
+				token, err := s.fetchCPAToken(ctx, pool, name)
+				results <- result{name: name, token: token, err: err}
+			}
+		}()
 	}
+	go func() {
+		for _, name := range names {
+			jobs <- name
+		}
+		close(jobs)
+	}()
 	go func() {
 		wait.Wait()
 		close(results)
@@ -175,7 +194,7 @@ func (s *SourceService) fetchCPAToken(ctx context.Context, pool repository.CPA, 
 		return "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+pool.SecretKey)
-	response, err := s.proxy.Client("", false, false).Do(req)
+	response, err := s.proxy.ControlledClient().Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -184,7 +203,7 @@ func (s *SourceService) fetchCPAToken(ctx context.Context, pool repository.CPA, 
 		return "", fmt.Errorf("HTTP %d", response.StatusCode)
 	}
 	var payload map[string]any
-	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(io.LimitReader(response.Body, 4<<20)).Decode(&payload); err != nil {
 		return "", err
 	}
 	token, _ := payload["access_token"].(string)
@@ -206,10 +225,40 @@ func (s *SourceService) SubAccounts(ctx context.Context, sub repository.Sub, pag
 	if sub.GroupID != "" {
 		params.Set("group", sub.GroupID)
 	}
-	return s.subPage(ctx, headers, sub.BaseURL, "/api/v1/admin/accounts", params)
+	items, total, err := s.subPage(ctx, headers, sub.BaseURL, "/api/v1/admin/accounts", params)
+	return publicSubAccounts(items), total, err
+}
+
+// publicSubAccounts 只把展示所需的非秘密字段返回给管理前端，凭据类字段一律丢弃（C-09）。
+func publicSubAccounts(items []map[string]any) []map[string]any {
+	allowed := []string{"id", "name", "email", "status", "platform", "type", "group_id", "group_ids", "groups", "priority", "concurrency", "schedulable", "created_at", "updated_at", "last_used_at", "error_message", "notes", "plan_type", "expires_at"}
+	result := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		clean := make(map[string]any, len(allowed))
+		for _, key := range allowed {
+			if value, ok := item[key]; ok {
+				clean[key] = value
+			}
+		}
+		if extra, ok := item["extra"].(map[string]any); ok {
+			if email, ok := extra["email"]; ok && clean["email"] == nil {
+				clean["email"] = email
+			}
+		}
+		if credentials, ok := item["credentials"].(map[string]any); ok && clean["email"] == nil {
+			if email, ok := credentials["email"]; ok {
+				clean["email"] = email
+			}
+		}
+		result = append(result, clean)
+	}
+	return result
 }
 
 func (s *SourceService) ImportSub(ctx context.Context, sub repository.Sub, ids []string, all bool, search string) (repository.ImportJob, error) {
+	if len(ids) > maxImportItems {
+		return repository.ImportJob{}, fmt.Errorf("一次最多导入 %d 个账号", maxImportItems)
+	}
 	total := len(ids)
 	if all {
 		_, count, err := s.SubAccounts(ctx, sub, 1, 1, search)
@@ -297,7 +346,7 @@ func (s *SourceService) fetchSubTokens(ctx context.Context, sub repository.Sub, 
 		return nil, nil, err
 	}
 	copyHeaders(req.Header, headers)
-	response, err := s.proxy.Client("", false, false).Do(req)
+	response, err := s.proxy.ControlledClient().Do(req)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -368,7 +417,7 @@ func (s *SourceService) subPage(ctx context.Context, headers http.Header, baseUR
 		return nil, 0, err
 	}
 	copyHeaders(req.Header, headers)
-	response, err := s.proxy.Client("", false, false).Do(req)
+	response, err := s.proxy.ControlledClient().Do(req)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -382,7 +431,7 @@ func (s *SourceService) subPage(ctx context.Context, headers http.Header, baseUR
 		return nil, 0, fmt.Errorf("sub2api %s failed: HTTP %d %s", kind, response.StatusCode, body)
 	}
 	var payload map[string]any
-	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(io.LimitReader(response.Body, 32<<20)).Decode(&payload); err != nil {
 		return nil, 0, err
 	}
 	items, total := pagedItems(payload)
@@ -401,7 +450,7 @@ func (s *SourceService) subHeaders(ctx context.Context, sub repository.Sub) (htt
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	response, err := s.proxy.Client("", false, false).Do(req)
+	response, err := s.proxy.ControlledClient().Do(req)
 	if err != nil {
 		return nil, err
 	}

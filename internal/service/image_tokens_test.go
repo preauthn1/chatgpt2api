@@ -12,4 +12,3 @@ func TestImageTokenCounts(t *testing.T) {
 		}
 	}
 }
-

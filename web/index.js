@@ -5,11 +5,32 @@ import { EventSourceParserStream } from "eventsource-parser/stream";
 /* ---------- 请求与登录态 ---------- */
 const SESSION_KEY = "chatgpt2api_session";
 
+// 登录态只存 sessionStorage：关闭标签页即失效，不再把访问密钥长期留在 localStorage（E-04）。
+localStorage.removeItem(SESSION_KEY);
 const session = {
-  get: () => JSON.parse(localStorage.getItem(SESSION_KEY)),
-  set: (value) => localStorage.setItem(SESSION_KEY, JSON.stringify(value)),
-  clear: () => localStorage.removeItem(SESSION_KEY),
+  get: () => JSON.parse(sessionStorage.getItem(SESSION_KEY)),
+  set: (value) => sessionStorage.setItem(SESSION_KEY, JSON.stringify(value)),
+  clear: () => sessionStorage.removeItem(SESSION_KEY),
 };
+
+/** HTML 转义：所有拼进 innerHTML 的动态文本都要先经过这里。 */
+function escapeHTML(value) {
+  return String(value).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
+}
+
+/** 只放行同源、http(s)、以及图片 data/blob URL；javascript: 等协议一律替换为空（E-10）。 */
+function safeURL(value) {
+  const raw = String(value ?? "");
+  if (!raw) return "";
+  if (/^data:image\/(png|jpe?g|webp|gif);base64,/i.test(raw) || raw.startsWith("blob:")) return raw;
+  try {
+    const url = new URL(raw, location.href);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.href : "";
+  } catch {
+    return "";
+  }
+}
+window.safeURL = safeURL;
 
 function errorText(value) {
   if (typeof value === "string") return value;
@@ -85,7 +106,9 @@ const readDataUrl = (file) => new Promise((resolve, reject) => {
 });
 
 async function urlToFile(url, name) {
-  const blob = await (await fetch(url)).blob();
+  const target = safeURL(url);
+  if (!target) throw new Error("不支持的图片地址");
+  const blob = await (await fetch(target, { credentials: "same-origin" })).blob();
   return new File([blob], name, { type: blob.type });
 }
 
@@ -168,7 +191,14 @@ async function markdown(text) {
 customElements.define("ui-icon", class extends HTMLElement {
   static observedAttributes = ["name"];
   attributeChangedCallback() {
-    this.innerHTML = `<svg aria-hidden="true"><use href="#${this.getAttribute("name")}"></use></svg>`;
+    const name = String(this.getAttribute("name") || "");
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("aria-hidden", "true");
+    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    // 图标只允许引用页面内 symbol id，拒绝任何可能跳出属性上下文的字符（E-02）。
+    if (/^[a-z0-9-]{1,64}$/i.test(name)) use.setAttribute("href", `#${name}`);
+    svg.append(use);
+    this.replaceChildren(svg);
   }
 });
 
@@ -284,7 +314,7 @@ customElements.define("ui-pager", class extends HTMLElement {
     const size = Number(this.getAttribute("size"));
     const total = Number(this.getAttribute("total"));
     const pages = Math.max(1, Math.ceil(total / size));
-    const sizes = (this.getAttribute("sizes") || "10,20,50,100").split(",");
+    const sizes = (this.getAttribute("sizes") || "10,20,50,100").split(",").map(Number).filter((item) => Number.isInteger(item) && item > 0);
     this.innerHTML = `
       <span>共 ${fmtNumber(total)} 条</span>
       <button type="button" class="btn btn-ghost btn-xs btn-square" data-page="${page - 1}" ${page <= 1 ? "disabled" : ""} aria-label="上一页"><ui-icon name="chevron-left" class="icon-sm"></ui-icon></button>
@@ -365,7 +395,7 @@ customElements.define("ui-date", class extends HTMLElement {
 
   render() {
     const text = [this.#value].flat().join(" 至 ");
-    this.button.innerHTML = `<ui-icon name="calendar-days" class="icon-sm text-subtle"></ui-icon><span class="grow truncate${text ? "" : " text-subtle"}">${text || this.getAttribute("placeholder")}</span>${text ? `<span class="date-clear" data-clear role="button" aria-label="清除日期"><ui-icon name="x" class="icon-sm"></ui-icon></span>` : ""}`;
+    this.button.innerHTML = `<ui-icon name="calendar-days" class="icon-sm text-subtle"></ui-icon><span class="grow truncate${text ? "" : " text-subtle"}">${escapeHTML(text || this.getAttribute("placeholder") || "")}</span>${text ? `<span class="date-clear" data-clear role="button" aria-label="清除日期"><ui-icon name="x" class="icon-sm"></ui-icon></span>` : ""}`;
   }
 
   renderPanel() {
@@ -2036,6 +2066,7 @@ Alpine.magic("num", () => fmtNumber);
 Alpine.magic("bytes", () => fmtBytes);
 Alpine.magic("duration", () => fmtDuration);
 Alpine.magic("md", () => markdown);
+Alpine.magic("url", () => safeURL);
 Alpine.magic("copy", (el) => (text) => copyText(text, el));
 Alpine.magic("go", () => navigate);
 

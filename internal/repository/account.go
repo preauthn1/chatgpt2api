@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -43,7 +44,11 @@ func (r *Repository) AccountPage(ctx context.Context, page int, pageSize int, qu
 		if r.db.Dialector.Name() == "postgres" {
 			operator = "ILIKE"
 		}
-		db = db.Where("email "+operator+" ?", "%"+query+"%")
+		if len(query) > 200 {
+			query = query[:200]
+		}
+		escaped := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(query)
+		db = db.Where("email "+operator+" ? ESCAPE '!'", "%"+escaped+"%")
 	}
 	if accountType != "" {
 		db = db.Where("type = ?", accountType)
@@ -280,7 +285,7 @@ func (r *Repository) TouchAccount(ctx context.Context, email string, now string)
 
 func (r *Repository) AcquireImageAccount(ctx context.Context, routes []string, plans []string, concurrency int, attempted map[string]bool) (Account, bool, error) {
 	var candidates []Account
-	db := r.db.WithContext(ctx).Where("status = ? AND quota > 0", "正常")
+	db := r.db.WithContext(ctx).Where("status = ? AND quota > 0 AND email IS NOT NULL AND email <> ''", "正常")
 	webRoute := slices.Contains(routes, "web")
 	if !webRoute {
 		db = db.Where("is_codex = ?", true)
@@ -293,7 +298,7 @@ func (r *Repository) AcquireImageAccount(ctx context.Context, routes []string, p
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	for _, candidate := range candidates {
-		if attempted[*candidate.Email] {
+		if candidate.Email == nil || *candidate.Email == "" || attempted[*candidate.Email] {
 			continue
 		}
 		claim := r.db.WithContext(ctx).Model(&Account{}).Where(
@@ -347,7 +352,7 @@ func (r *Repository) ImageAccountAvailable(ctx context.Context, routes []string,
 	return count > 0, nil
 }
 
-func (r *Repository) ReleaseImageAccount(ctx context.Context, email string, success bool, now string) (Account, error) {
+func (r *Repository) ReleaseImageAccountByLease(ctx context.Context, id int64, success bool, now string) (Account, error) {
 	values := map[string]any{
 		"image_inflight": gorm.Expr("CASE WHEN image_inflight > 0 THEN image_inflight - 1 ELSE 0 END"),
 		"last_used_at":   now,
@@ -360,14 +365,14 @@ func (r *Repository) ReleaseImageAccount(ctx context.Context, email string, succ
 	} else {
 		values["fail"] = gorm.Expr("fail + 1")
 	}
-	result := r.db.WithContext(ctx).Model(&Account{}).Where("email = ?", email).Updates(values)
+	result := r.db.WithContext(ctx).Model(&Account{}).Where("id = ?", id).Updates(values)
 	if result.Error != nil {
 		return Account{}, result.Error
 	}
 	if result.RowsAffected == 0 {
 		return Account{}, ErrNotFound
 	}
-	return r.AccountByEmail(ctx, email)
+	return r.AccountByID(ctx, id)
 }
 
 func (r *Repository) ReleaseImageAccountByID(ctx context.Context, id int64) error {

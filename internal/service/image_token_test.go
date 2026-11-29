@@ -21,7 +21,7 @@ func TestImageTokenFailsFastWithoutAccounts(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	started := time.Now()
-	if _, err := accounts.ImageToken(ctx, []string{"web"}, nil); err == nil {
+	if _, _, err := accounts.ImageToken(ctx, []string{"web"}, nil); err == nil {
 		t.Fatal("expected error without accounts")
 	}
 	if elapsed := time.Since(started); elapsed > time.Second {

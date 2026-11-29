@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/preauthn1/chatgpt2api/internal/config"
@@ -105,12 +106,48 @@ func ValidateControlledURL(raw string) error {
 		return errors.New("服务地址无法解析")
 	}
 	for _, ip := range ips {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		if blockedIP(ip) {
 			return errors.New("服务地址解析到受保护网络")
 		}
 	}
 	return nil
 }
+
+func blockedIP(ip net.IP) bool {
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsInterfaceLocalMulticast() ||
+		ip.Equal(net.IPv4(100, 100, 100, 200)) || (ip.To4() != nil && ip.To4()[0] == 100 && ip.To4()[1]&0xc0 == 64) // CGNAT 100.64/10、阿里云元数据
+}
+
+var controlledClient = &http.Client{
+	Timeout: 60 * time.Second,
+	// 外部源（CPA/Sub2API）请求在拨号时再次校验真实 IP，防止 DNS rebinding 绕过保存时的检查；
+	// 重定向逐跳校验，且最多 3 次。
+	Transport: &http.Transport{
+		Proxy: nil,
+		DialContext: (&net.Dialer{Timeout: 10 * time.Second, Control: func(network string, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return err
+			}
+			if ip := net.ParseIP(host); ip == nil || blockedIP(ip) {
+				return errors.New("服务地址解析到受保护网络")
+			}
+			return nil
+		}}).DialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		MaxIdleConnsPerHost:   4,
+	},
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 3 {
+			return errors.New("too many redirects")
+		}
+		return ValidateControlledURL(req.URL.String())
+	},
+}
+
+// ControlledClient 返回访问用户配置的外部服务（CPA/Sub2API）专用的 HTTP 客户端。
+func (s *ProxyService) ControlledClient() *http.Client { return controlledClient }
 
 func (s *ProxyService) UpstreamClearance(ctx context.Context, targetURL string) (string, map[string]string) {
 	if !s.config.ProxyRuntime.Enabled || s.config.ProxyRuntime.Clearance.Mode == "none" {

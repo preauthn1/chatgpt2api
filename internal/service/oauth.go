@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -82,20 +83,24 @@ func (s *OAuthService) Finish(ctx context.Context, sessionID string, callback st
 	if code == "" {
 		return nil, errors.New("缺少 code 或 callback URL")
 	}
-	if state != "" {
-		stateID, _, _ := strings.Cut(state, ".")
-		if stateID != "" {
-			sessionID = stateID
-		}
+	// state 必须存在且与调用方会话一致，不允许用 callback 里的 state 改写会话（C-01）。
+	if state == "" {
+		return nil, errors.New("请粘贴包含 code 与 state 的完整回调地址")
+	}
+	if stateID, _, _ := strings.Cut(state, "."); stateID != sessionID {
+		return nil, errors.New("state 与当前登录会话不匹配，请重新生成后重试")
 	}
 	s.mu.Lock()
 	s.purge()
 	session, ok := s.sessions[sessionID]
+	if ok {
+		delete(s.sessions, sessionID) // 一次性消费，失败也需重新生成
+	}
 	s.mu.Unlock()
 	if !ok {
 		return nil, errors.New("OAuth 会话已过期或不存在，请重新生成")
 	}
-	if state != "" && state != session.State {
+	if subtle.ConstantTimeCompare([]byte(state), []byte(session.State)) != 1 {
 		return nil, errors.New("state 不匹配，请重新生成后重试")
 	}
 	payload, _ := json.Marshal(map[string]string{"client_id": openAIPlatformClientID, "code_verifier": session.Verifier, "grant_type": "authorization_code", "code": code, "redirect_uri": openAIRedirectURI})
@@ -109,7 +114,7 @@ func (s *OAuthService) Finish(ctx context.Context, sessionID string, callback st
 		return nil, err
 	}
 	defer response.Body.Close()
-	body, err := io.ReadAll(response.Body)
+	body, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	if err != nil {
 		return nil, err
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/preauthn1/chatgpt2api/internal/config"
@@ -15,6 +16,8 @@ const maxActiveTasks = 10
 var ErrTooManyTasks = errors.New("进行中的任务太多了，请等一部分完成后再提交")
 
 type TaskService struct {
+	// submitMu 让“统计活动任务数 + 写入新任务”成为一个原子步骤（C-03 TOCTOU）。
+	submitMu sync.Mutex
 	repo     *repository.Repository
 	ai       *AIService
 	config   *config.Config
@@ -49,6 +52,8 @@ func (s *TaskService) SubmitImage(ctx context.Context, identity Identity, reques
 	if request.Model == "" || request.Model == "auto" {
 		request.Model = s.config.ImageModelName
 	}
+	s.submitMu.Lock()
+	defer s.submitMu.Unlock()
 	active, err := s.repo.CountActiveTasks(ctx, identity.ID)
 	if err != nil {
 		return repository.Task{}, err
@@ -101,7 +106,7 @@ func (s *TaskService) runImage(identity Identity, task repository.Task, request 
 			task.ConversationID = imageErr.ConversationID
 			task.AccountEmail = imageErr.AccountEmail
 		}
-		task.Status, task.Error, task.Progress = "error", err.Error(), ""
+		task.Status, task.Error, task.Progress = "error", PublicErrorText(err), ""
 		s.repo.SaveTask(ctx, task)
 		return
 	}
@@ -125,4 +130,3 @@ func title(value string) string {
 	}
 	return value
 }
-

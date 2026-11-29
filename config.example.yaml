@@ -1,5 +1,5 @@
 # 认证密钥，调用 API 必须在请求头中携带 Bearer {api-key}
-api-key: chatgpt2api
+api-key: "" # 必填：至少 32 位随机字符串，例如 openssl rand -hex 32；留空或使用公开示例值将拒绝启动
 
 # 全局代理地址，留空表示不启用（支持 HTTP/HTTPS/SOCKS5 等）
 proxy: ""

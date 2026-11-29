@@ -7,9 +7,9 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"errors"
-	"io"
 	"image"
 	"image/png"
+	"io"
 	"mime"
 	"os"
 	"path/filepath"
@@ -58,17 +58,32 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string) (S
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 			return StoredImage{}, err
 		}
-		if err := os.WriteFile(path, data, 0644); err != nil {
+		temp := path + ".tmp-" + strconvTime(now)
+		if err := os.WriteFile(temp, data, 0644); err != nil {
+			os.Remove(temp)
 			return StoredImage{}, err
+		}
+		if err := os.Rename(temp, path); err != nil {
+			os.Remove(temp)
+			return StoredImage{}, err
+		}
+	}
+	rollback := func() {
+		if local {
+			if path, err := s.path(rel); err == nil {
+				os.Remove(path)
+			}
 		}
 	}
 	if webdav {
 		client := s.webdav()
 		if err := client.MkdirAll(filepath.ToSlash(filepath.Dir(filepath.Join(settings.WebDAVRootPath, rel))), 0755); err != nil {
+			rollback()
 			return StoredImage{}, err
 		}
 		remote = strings.TrimSuffix(settings.WebDAVURL, "/") + "/" + filepath.ToSlash(filepath.Join(settings.WebDAVRootPath, rel))
 		if err := client.Write(filepath.ToSlash(filepath.Join(settings.WebDAVRootPath, rel)), data, 0644); err != nil {
+			rollback()
 			return StoredImage{}, err
 		}
 	}
@@ -84,6 +99,7 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string) (S
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.repo.SaveFile(ctx, item); err != nil {
+		rollback()
 		return StoredImage{}, err
 	}
 	prefix := strings.TrimSuffix(settings.PublicBaseURL, "/")
@@ -503,7 +519,41 @@ func (s *ImageService) path(rel string) (string, error) {
 	if path != root && !strings.HasPrefix(path, root+string(os.PathSeparator)) {
 		return "", repository.ErrNotFound
 	}
+	// 拒绝路径中任何已存在的符号链接组件，防止经 symlink 读写图片目录之外的文件（C-05）。
+	if err := rejectSymlinks(root, path); err != nil {
+		return "", repository.ErrNotFound
+	}
 	return path, nil
+}
+
+// rejectSymlinks 逐级检查 root 之下的已存在路径组件，遇到符号链接即拒绝；不存在的组件视为安全（后续写入新建）。
+func rejectSymlinks(root string, path string) error {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return err
+	}
+	current := root
+	if info, err := os.Lstat(root); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		// 根目录本身允许是符号链接（部署时常把 data/images 挂到别处），只检查其下组件。
+		current = root
+	}
+	for _, part := range strings.Split(rel, string(os.PathSeparator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("symlink not allowed")
+		}
+	}
+	return nil
 }
 func (s *ImageService) webdav() *gowebdav.Client {
 	settings := s.config.Image.Storage

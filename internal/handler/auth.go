@@ -1,13 +1,13 @@
 package handler
 
 import (
-	"time"
 	"errors"
-	"strings"
 	"github.com/preauthn1/chatgpt2api/internal/repository"
 	"github.com/preauthn1/chatgpt2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"net/http"
+	"strings"
+	"time"
 )
 
 type AuthHandler struct {
@@ -29,9 +29,8 @@ func (h *AuthHandler) RegisterRoutes(router *gin.RouterGroup) {
 }
 
 func (h *AuthHandler) login(c *gin.Context) {
-	identity, err := h.service.Authenticate(c.Request.Context(), c.GetHeader("Authorization"), true)
-	if err != nil {
-		writeError(c, http.StatusUnauthorized, service.ErrUnauthorized)
+	identity, ok := authenticateLimited(c, h.service, c.GetHeader("Authorization"), true)
+	if !ok {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "version": h.version, "role": identity.Role, "subject_id": identity.ID, "name": identity.Name})
@@ -113,15 +112,15 @@ type APIKeyResponse struct {
 	LastUsedAt *time.Time `json:"last_used_at"`
 }
 type CreateAPIKeyRequest struct {
-	Name  string `json:"name"`
-	Key   string `json:"key" binding:"required"`
+	Name  string   `json:"name"`
+	Key   string   `json:"key" binding:"required"`
 	Plan  []string `json:"plan" binding:"required,min=1,dive,oneof=free plus team pro"`
 	Route []string `json:"route" binding:"required,min=1,dive,oneof=web codex"`
 }
 type UpdateAPIKeyRequest struct {
-	Name    *string `json:"name"`
-	Enabled *bool   `json:"enabled"`
-	Key     *string `json:"key"`
+	Name    *string  `json:"name"`
+	Enabled *bool    `json:"enabled"`
+	Key     *string  `json:"key"`
 	Plan    []string `json:"plan" binding:"omitempty,dive,oneof=free plus team pro"`
 	Route   []string `json:"route" binding:"omitempty,dive,oneof=web codex"`
 }

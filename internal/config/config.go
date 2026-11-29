@@ -162,6 +162,10 @@ func Load(path string) (*Config, error) {
 	if cfg.APIKey == "" {
 		return nil, errors.New("请先在 config.yaml 或 CHATGPT2API_AUTH_KEY 中设置管理员密钥")
 	}
+	// 拒绝公开示例值与过短密钥，防止用默认配置启动后台（E-01）。
+	if weakAdminKey(cfg.APIKey) {
+		return nil, errors.New("管理员密钥过弱：不能使用公开示例值，且长度至少 16 位，建议 openssl rand -hex 32 生成")
+	}
 	return cfg, nil
 }
 
@@ -318,4 +322,12 @@ func preserveClearance(current any, incoming any) any {
 	delete(clearance, "has_cf_cookies")
 	delete(clearance, "has_cf_clearance")
 	return next
+}
+
+func weakAdminKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "chatgpt2api", "changeme", "change_me", "change_me_to_a_long_random_value", "admin", "password", "123456":
+		return true
+	}
+	return len(strings.TrimSpace(key)) < 16
 }

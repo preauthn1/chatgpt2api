@@ -99,7 +99,32 @@ func (Turnstile) XORString(value string, key string) string {
 	return string(source)
 }
 
+// turnstile 解释器预算：输入、指令总数与递归深度都有上限，防止上游内容耗尽 CPU/栈（D-04）。
+const (
+	turnstileMaxInput = 1 << 20
+	turnstileMaxSteps = 200000
+	turnstileMaxDepth = 64
+	turnstileMaxTime  = 2 * time.Second
+)
+
+type turnstileBudget struct {
+	steps    int
+	depth    int
+	deadline time.Time
+}
+
+func (b *turnstileBudget) enter() bool {
+	b.steps++
+	b.depth++
+	return b.steps <= turnstileMaxSteps && b.depth <= turnstileMaxDepth && (b.steps%1024 != 0 || time.Now().Before(b.deadline))
+}
+
+func (b *turnstileBudget) leave() { b.depth-- }
+
 func (t Turnstile) Solve(dx string, pToken string) string {
+	if len(dx) > turnstileMaxInput {
+		return ""
+	}
 	decoded, err := base64.StdEncoding.DecodeString(dx)
 	if err != nil {
 		return ""
@@ -111,19 +136,28 @@ func (t Turnstile) Solve(dx string, pToken string) string {
 	values := map[int]any{1: 1, 2: 2, 3: 3, 5: 5, 6: 6, 7: 7, 8: 8, 9: tokens, 10: "window", 14: 14, 15: 15, 16: pToken, 17: 17, 18: 18, 19: 19, 20: 20, 21: 21, 23: 23, 24: 24}
 	result := ""
 	started := time.Now()
+	budget := &turnstileBudget{deadline: started.Add(turnstileMaxTime)}
 	for _, token := range tokens {
+		if budget.steps > turnstileMaxSteps || time.Now().After(budget.deadline) {
+			break
+		}
 		func() {
 			defer func() { recover() }()
-			t.run(token, values, &result, started)
+			t.run(token, values, &result, started, budget)
 		}()
 	}
 	return result
 }
 
-func (t Turnstile) run(token []any, values map[int]any, result *string, started time.Time) {
+func (t Turnstile) run(token []any, values map[int]any, result *string, started time.Time, budget *turnstileBudget) {
 	if len(token) == 0 {
 		return
 	}
+	if !budget.enter() {
+		budget.leave()
+		panic("turnstile budget exceeded")
+	}
+	defer budget.leave()
 	opcode := int(token[0].(float64))
 	number := func(index int) int { return int(token[index].(float64)) }
 	invoke := func(target any, args []any) {
@@ -134,7 +168,7 @@ func (t Turnstile) run(token []any, values map[int]any, result *string, started 
 		call := make([]any, 1, len(args)+1)
 		call[0] = float64(code)
 		call = append(call, args...)
-		t.run(call, values, result, started)
+		t.run(call, values, result, started, budget)
 	}
 	switch opcode {
 	case 1:

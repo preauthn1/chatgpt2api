@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -12,15 +14,100 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// window 是固定时间窗口计数器。
+type window struct {
+	start time.Time
+	count int
+}
+
+// authFailures 记录每个来源在一分钟窗口内的认证失败次数（F-01）。
+var authFailures = newFailureLimiter(30, time.Minute)
+
+type failureLimiter struct {
+	mu      sync.Mutex
+	limit   int
+	window  time.Duration
+	entries map[string]*window
+}
+
+func newFailureLimiter(limit int, length time.Duration) *failureLimiter {
+	return &failureLimiter{limit: limit, window: length, entries: map[string]*window{}}
+}
+
+// blocked 返回该来源是否已超过失败上限，以及剩余等待秒数。
+func (l *failureLimiter) blocked(key string) (bool, int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	item, ok := l.entries[key]
+	if !ok || time.Since(item.start) >= l.window {
+		return false, 0
+	}
+	return item.count >= l.limit, int((l.window - time.Since(item.start)).Seconds()) + 1
+}
+
+func (l *failureLimiter) fail(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	item, ok := l.entries[key]
+	if !ok || now.Sub(item.start) >= l.window {
+		item = &window{start: now}
+		l.entries[key] = item
+	}
+	item.count++
+	if len(l.entries) > 8192 {
+		for id, candidate := range l.entries {
+			if now.Sub(candidate.start) >= l.window {
+				delete(l.entries, id)
+			}
+		}
+	}
+}
+
+// clientKey 取请求来源：只有直连地址是本机/内网（反向代理）时才信任 CF-Connecting-IP / X-Forwarded-For。
+func clientKey(c *gin.Context) string {
+	remote := c.RemoteIP()
+	if ip, err := netip.ParseAddr(remote); err == nil && (ip.IsLoopback() || ip.IsPrivate()) {
+		if value := strings.TrimSpace(c.GetHeader("CF-Connecting-IP")); value != "" {
+			return value
+		}
+		if value := c.GetHeader("X-Forwarded-For"); value != "" {
+			first, _, _ := strings.Cut(value, ",")
+			if first = strings.TrimSpace(first); first != "" {
+				return first
+			}
+		}
+	}
+	return remote
+}
+
+// authenticateLimited 统一处理带失败限流的认证；超过上限时直接 429，不再查询数据库。
+func authenticateLimited(c *gin.Context, auth *service.AuthService, authorization string, touch bool) (service.Identity, bool) {
+	key := clientKey(c)
+	if blocked, retry := authFailures.blocked(key); blocked && !auth.IsAdminKey(authorization) {
+		c.Header("Retry-After", strconv.Itoa(retry))
+		c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"detail": gin.H{"error": "认证失败次数过多，请稍后重试"}})
+		return service.Identity{}, false
+	}
+	identity, err := auth.Authenticate(c.Request.Context(), authorization, touch)
+	if err != nil {
+		if errors.Is(err, service.ErrUnauthorized) {
+			authFailures.fail(key)
+		}
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"detail": gin.H{"error": service.ErrUnauthorized.Error()}})
+		return service.Identity{}, false
+	}
+	return identity, true
+}
+
 func Identity(auth *service.AuthService) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		authorization := c.GetHeader("Authorization")
 		if authorization == "" && c.GetHeader("x-api-key") != "" {
 			authorization = "Bearer " + c.GetHeader("x-api-key")
 		}
-		identity, err := auth.Authenticate(c.Request.Context(), authorization, true)
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"detail": gin.H{"error": service.ErrUnauthorized.Error()}})
+		identity, ok := authenticateLimited(c, auth, authorization, true)
+		if !ok {
 			return
 		}
 		c.Set("identity", identity)
@@ -74,10 +161,6 @@ func RateLimit(perMinute int) gin.HandlerFunc {
 	if perMinute <= 0 {
 		return func(c *gin.Context) { c.Next() }
 	}
-	type window struct {
-		start time.Time
-		count int
-	}
 	var mu sync.Mutex
 	windows := map[string]*window{}
 	windowLength := time.Minute
@@ -129,5 +212,8 @@ func writeResult(c *gin.Context, value any, err error) {
 }
 
 func writeError(c *gin.Context, status int, err error) {
-	c.JSON(status, gin.H{"detail": gin.H{"error": err.Error()}})
+	c.JSON(status, gin.H{"detail": gin.H{"error": publicError(err)}})
 }
+
+// publicError 见 service.PublicErrorText。
+func publicError(err error) string { return service.PublicErrorText(err) }
