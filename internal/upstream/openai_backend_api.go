@@ -44,19 +44,21 @@ type OpenAIBackendOptions struct {
 }
 
 type OpenAIBackendAPI struct {
-	baseURL      string
-	accessToken  string
-	accountID    string
-	sentinel     string
-	proof        string
-	turnstile    string
-	accountProxy string
-	proxy        ClientProvider
-	options      OpenAIBackendOptions
-	deviceID     string
-	sessionID    string
-	build        string
-	version      string
+	// imageToolUsed 记录最近一次对话里模型是否调用了生图工具（文字 + 图片同时回复时用于补取图片）。
+	imageToolUsed bool
+	baseURL       string
+	accessToken   string
+	accountID     string
+	sentinel      string
+	proof         string
+	turnstile     string
+	accountProxy  string
+	proxy         ClientProvider
+	options       OpenAIBackendOptions
+	deviceID      string
+	sessionID     string
+	build         string
+	version       string
 }
 
 type ClientProvider interface {
@@ -190,7 +192,8 @@ func (u *OpenAIBackendAPI) startConversationWithMessage(ctx context.Context, mes
 		return "", "", "", err
 	}
 	defer response.Body.Close()
-	conversationID, messageID, finalText, err := readConversationSSEWithMessage(response.Body, delta, requireText, created)
+	u.imageToolUsed = false
+	conversationID, messageID, finalText, err := readConversationSSEFull(response.Body, delta, requireText, &u.imageToolUsed, created)
 	return conversationID, messageID, finalText, err
 }
 
@@ -287,6 +290,9 @@ func (u *OpenAIBackendAPI) Conversation(ctx context.Context, id string) (map[str
 }
 
 // DeleteConversation 调用网页端删除会话接口。
+// ImageToolUsed 返回最近一次 StartConversation 是否调用了生图工具。
+func (u *OpenAIBackendAPI) ImageToolUsed() bool { return u.imageToolUsed }
+
 func (u *OpenAIBackendAPI) DeleteConversation(ctx context.Context, id string) error {
 	response, err := u.request(ctx, http.MethodDelete, "/backend-api/conversation/id/"+id, nil, nil)
 	if err == nil {

@@ -138,6 +138,33 @@ func readConversationSSEWithTextRequirement(reader io.Reader, delta func(string)
 // the stream, so callers that need to address that message afterwards (speech
 // synthesis) can skip a second round trip to fetch the conversation.
 func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, requireText bool, createdCallbacks ...func(string) error) (string, string, string, error) {
+	return readConversationSSEFull(reader, delta, requireText, nil, createdCallbacks...)
+}
+
+// imageToolMessage 判断事件里是否出现了生图工具调用或生图工具返回（模型在对话中画图）。
+func imageToolMessage(event map[string]any) bool {
+	candidates := []map[string]any{event}
+	if value, ok := event["v"].(map[string]any); ok {
+		candidates = append(candidates, value)
+	}
+	for _, candidate := range candidates {
+		message, _ := candidate["message"].(map[string]any)
+		if message == nil {
+			continue
+		}
+		author, _ := message["author"].(map[string]any)
+		name, _ := author["name"].(string)
+		recipient, _ := message["recipient"].(string)
+		metadata, _ := message["metadata"].(map[string]any)
+		if strings.HasPrefix(recipient, "t2uay3k") || strings.HasPrefix(name, "t2uay3k") || name == "image_gen" || metadata["image_gen_async"] == true {
+			return true
+		}
+	}
+	return false
+}
+
+// readConversationSSEFull 与 readConversationSSEWithMessage 相同，另外通过 imageTool 报告本轮是否调用了生图工具。
+func readConversationSSEFull(reader io.Reader, delta func(string) error, requireText bool, imageTool *bool, createdCallbacks ...func(string) error) (string, string, string, error) {
 	var created func(string) error
 	if len(createdCallbacks) > 0 {
 		created = createdCallbacks[0]
@@ -171,6 +198,9 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 			}
 		}
 		eventCounts[eventType]++
+		if imageTool != nil && !*imageTool && imageToolMessage(event) {
+			*imageTool = true
+		}
 		if value := event["error"]; value != nil {
 			upstreamError = fmt.Sprint(value)
 		} else if value := event["error_code"]; value != nil {

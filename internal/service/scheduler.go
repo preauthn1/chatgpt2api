@@ -40,7 +40,7 @@ func (s *Scheduler) cleanupImages(ctx context.Context) {
 	defer ticker.Stop()
 	for {
 		s.images.CleanupExpired(ctx)
-		s.images.Cleanup(ctx, int64(s.config.Image.MinFreeMB), false)
+		s.images.CleanupForPressure(ctx, int64(s.config.Image.MinFreeMB))
 		s.tasks.CleanupExpired(ctx)
 		s.logs.CleanupExpired(ctx, time.Now().AddDate(0, 0, -s.config.Image.RetentionDays))
 		select {

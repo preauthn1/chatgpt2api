@@ -172,6 +172,32 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 				err = imageErr
 			}
 		}
+		if err == nil && conversationID != "" && client.ImageToolUsed() {
+			// 模型既回了文字又画了图：补取图片并追加到回复末尾（必须在删除会话之前）。
+			callLog.Add("上游调用了生图工具，开始取回图片", map[string]any{"conversation_id": conversationID})
+			if text, imageErr := s.recoverConversationImages(ctx, client, conversationID); imageErr == nil {
+				extra := "\n\n" + text
+				output.WriteString(extra)
+				if authoritative != "" {
+					authoritative += extra
+				}
+				if delta != nil {
+					if deltaErr := delta(extra); deltaErr != nil {
+						err = deltaErr
+					}
+				}
+			} else {
+				callLog.Add("取回图片失败", map[string]any{"error": imageErr.Error()})
+				extra := "\n\n（图片未能生成：" + PublicErrorText(imageErr) + "）"
+				output.WriteString(extra)
+				if authoritative != "" {
+					authoritative += extra
+				}
+				if delta != nil {
+					delta(extra)
+				}
+			}
+		}
 		if err == nil {
 			// 上游中途重写时增量流不完整，以返回的权威全文为准
 			if authoritative != "" {

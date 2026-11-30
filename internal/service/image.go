@@ -10,6 +10,7 @@ import (
 	"image"
 	"image/png"
 	"io"
+	"log"
 	"mime"
 	"os"
 	"path/filepath"
@@ -437,6 +438,68 @@ func (s *ImageService) Compress() (map[string]int64, error) {
 		}
 	}
 	return map[string]int64{"compressed": count, "saved_bytes": saved, "saved_mb": saved / 1024 / 1024}, nil
+}
+
+// 自动清理的保护参数：磁盘紧张时也不删最近的图片，单轮删除有上限，
+// 且图片总量不足以填补缺口时（磁盘是被其他程序占满的）一张都不删。
+const (
+	pressureKeepRecent  = 24 * time.Hour
+	pressureMaxFiles    = 50
+	pressureMaxFraction = 0.2
+)
+
+// CleanupForPressure 是调度器使用的磁盘压力清理，带保护，避免其他程序写满磁盘时把图片全部删光。
+func (s *ImageService) CleanupForPressure(ctx context.Context, targetMB int64) (map[string]any, error) {
+	stats, err := s.Stats()
+	if err != nil {
+		return nil, err
+	}
+	free := int64(stats["disk_free_mb"].(uint64))
+	if free >= targetMB {
+		return map[string]any{"removed": 0, "skipped": "enough_space"}, nil
+	}
+	items, err := s.localImages()
+	if err != nil {
+		return nil, err
+	}
+	var total int64
+	candidates := items[:0]
+	cutoff := time.Now().Add(-pressureKeepRecent)
+	for _, item := range items {
+		if filepath.Ext(item.path) != ".png" {
+			continue
+		}
+		total += item.info.Size()
+		if item.info.ModTime().Before(cutoff) {
+			candidates = append(candidates, item)
+		}
+	}
+	need := (targetMB - free) << 20
+	if total < need {
+		log.Printf("image cleanup skipped: disk free %dMB < %dMB but all images total only %dMB; disk is filled by something else", free, targetMB, total>>20)
+		return map[string]any{"removed": 0, "skipped": "images_cannot_cover_deficit", "free_mb": free, "images_mb": total >> 20}, nil
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].info.ModTime().Before(candidates[j].info.ModTime()) })
+	limit := min(pressureMaxFiles, int(float64(len(items))*pressureMaxFraction)+1)
+	removed, freed := 0, int64(0)
+	for _, item := range candidates {
+		if removed >= limit || freed >= need {
+			break
+		}
+		if thumbnail, err := s.thumbnailPath(item.rel); err == nil {
+			os.Remove(thumbnail)
+		}
+		if err := os.Remove(item.path); err != nil {
+			continue
+		}
+		freed += item.info.Size()
+		removed++
+	}
+	if removed > 0 {
+		s.cleanupEmptyDirs()
+		log.Printf("image cleanup under disk pressure: removed %d images, freed %dMB", removed, freed>>20)
+	}
+	return map[string]any{"removed": removed, "freed_mb": freed >> 20}, nil
 }
 
 func (s *ImageService) Cleanup(ctx context.Context, targetMB int64, dryRun bool) (map[string]any, error) {
